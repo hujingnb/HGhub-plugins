@@ -17,7 +17,7 @@ async function fixture(t) {
   }
   const env = {...process.env};
   // 子进程会启动独立的 node --test，不能继承外层测试运行器标记。
-  for (const key of ['NODE_TEST_CONTEXT', 'MAKEFLAGS', 'MFLAGS', 'ID', 'PLUGIN', 'PLUGINS', 'DEV_HOST', 'APPIMAGE']) delete env[key];
+  for (const key of ['NODE_TEST_CONTEXT', 'MAKEFLAGS', 'MFLAGS', 'ID', 'PLUGIN', 'PLUGINS', 'DEV_HOST', 'APPIMAGE', 'APPIMAGE_EXTRACT_AND_RUN']) delete env[key];
   const run = (...args) => {
     const result = spawnSync('make', args, {cwd: directory, env, encoding: 'utf8', timeout: 10000});
     if (result.error) throw result.error;
@@ -109,4 +109,86 @@ test('accept 单测失败时不准备文件，通过后使用隔离目录启动'
   await assert.rejects(readFile(`${executable}.home/marker`), {code: 'ENOENT'});
   succeeds(run('accept', 'PLUGIN=example.demo'));
   assert.equal(await readFile(`${executable}.home/marker`, 'utf8'), 'launched');
+});
+
+test('preview 在新 home 中导入内容源和解析器后才启动 AppImage', async t => {
+  const {directory, run} = await fixture(t);
+  const resolver = join(directory, 'plugins/resolvers/preview.resolver');
+  await mkdir(resolver, {recursive: true});
+  await writeFile(join(resolver, 'plugin.js'), `
+export const meta = {id:'preview.resolver',name:'预览解析器',version:'1.0.0',protocol:1,kind:'resolver',matches:['*']};
+export default () => ({resolver:{resolve(){return {streams:[]};}}});
+`);
+  const devHost = join(directory, 'fixture-dev-host.cjs');
+  // 让测试宿主记录安装顺序，并在指定时模拟宿主拒绝导入。
+  await writeFile(devHost, `#!/usr/bin/env node
+const {mkdirSync,appendFileSync} = require('node:fs');
+const {join} = require('node:path');
+const path = process.argv[2];
+mkdirSync(path,{recursive:true});
+console.log(JSON.stringify({ready:true}));
+require('node:readline').createInterface({input:process.stdin}).on('line', line => {
+  const {id,action,params} = JSON.parse(line);
+  const pluginId = params.code.match(/id:\\s*'([^']+)'/)[1];
+  if (action !== 'import' || params.code.includes('REJECT_PREVIEW')) {
+    console.log(JSON.stringify({id,ok:false,error:{message:'模拟导入拒绝'}}));
+    return;
+  }
+  appendFileSync(join(path,'imported'),pluginId+'\\n');
+  console.log(JSON.stringify({id,ok:true,value:{meta:{id:pluginId},status:'ready'}}));
+});
+`, {mode: 0o700});
+  const app = join(directory, 'preview example.AppImage');
+  // 窗口测试替身只有看到两个导入记录后，才写出成功启动标记。
+  await writeFile(app, [
+    '#!/bin/sh', 'set -eu',
+    'test "$HOME" = "$PWD/HGhub.AppImage.home"',
+    'test -z "${APPIMAGE:-}"',
+    'grep -qx example.demo "$XDG_DATA_HOME/com.hghub.player/hpp/imported"',
+    'grep -qx preview.resolver "$XDG_DATA_HOME/com.hghub.player/hpp/imported"',
+    'printf "%s" "$PWD" > ../../preview-launched', '',
+  ].join('\n'));
+  const args = ['preview', `APPIMAGE=${app}`, `DEV_HOST=${devHost}`];
+  succeeds(run(...args));
+  const marker = join(directory, 'preview-launched');
+  const first = await readFile(marker, 'utf8');
+  assert.match(first, /\/\.acceptance\/preview\./);
+  succeeds(run(...args));
+  const second = await readFile(marker, 'utf8');
+  assert.notEqual(second, first);
+
+  const file = join(resolver, 'plugin.js');
+  await writeFile(file, (await readFile(file, 'utf8')) + '\n// REJECT_PREVIEW\n');
+  fails(run(...args), /preview\.resolver.*模拟导入拒绝/);
+  assert.equal(await readFile(marker, 'utf8'), second);
+});
+
+test('AppImage 仅在 FUSE 挂载故障后重试一次免挂载启动', async t => {
+  const {directory, run} = await fixture(t);
+  const app = join(directory, 'fuse-fixture.AppImage');
+  const args = ['accept', 'PLUGIN=example.demo', `APPIMAGE=${app}`];
+  const attempts = join(directory, '.acceptance/appimage/HGhub.AppImage.home/attempts');
+  // 模拟 AppImage 运行器。第一次拒绝挂载，第二次必须保留同一个 HOME。
+  await writeFile(app, [
+    '#!/bin/sh', 'set -eu',
+    'printf "%s\\n" "${APPIMAGE_EXTRACT_AND_RUN:-mount}" >> "$HOME/attempts"',
+    'if [ "${APPIMAGE_EXTRACT_AND_RUN:-}" = 1 ]; then exit 0; fi',
+    'printf "%s\\n" "/usr/bin/fusermount3: mount failed: Operation not permitted" >&2',
+    'exit 127', '',
+  ].join('\n'));
+  const started = run(...args);
+  succeeds(started);
+  assert.match(started.output, /自动改用免挂载模式/);
+  assert.equal(await readFile(attempts, 'utf8'), 'mount\n1\n');
+
+  // 相同退出码但诊断不是 FUSE 时，保留原错误并且不重试。
+  await writeFile(attempts, '');
+  await writeFile(app, [
+    '#!/bin/sh', 'set -eu',
+    'printf "%s\\n" "${APPIMAGE_EXTRACT_AND_RUN:-mount}" >> "$HOME/attempts"',
+    'printf "%s\\n" "无法启动图形界面" >&2',
+    'exit 127', '',
+  ].join('\n'));
+  fails(run(...args), /无法启动图形界面/);
+  assert.equal(await readFile(attempts, 'utf8'), 'mount\n');
 });

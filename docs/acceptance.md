@@ -20,7 +20,7 @@ make accept PLUGIN=example.demo
 make accept PLUGIN=example.demo APPIMAGE=/绝对路径/HGhub.AppImage
 ```
 
-`make accept` 先跑目标插件单测，通过后再启动 AppImage。默认复用 `.acceptance/appimage/HGhub.AppImage`，缺少时下载官方最新版。验收数据位于同目录的 `HGhub.AppImage.home/`，可复用它检查重启后的数据。只需准备 AppImage 时，用 `make appimage`，也支持 `APPIMAGE` 参数。
+`make accept` 先跑目标插件单测，通过后再启动 AppImage。默认复用 `.acceptance/appimage/HGhub.AppImage`，缺少时下载官方最新版。若 FUSE 挂载失败，命令会自动以免挂载模式重试。验收数据位于同目录的 `HGhub.AppImage.home/`，可复用它检查重启后的数据。只需准备 AppImage 时，用 `make appimage`，也支持 `APPIMAGE` 参数。
 
 在启动的窗口中：
 
@@ -29,3 +29,12 @@ make accept PLUGIN=example.demo APPIMAGE=/绝对路径/HGhub.AppImage
 3. 记录客户端版本、插件版本、验证场景及通过、失败或未测结果。
 
 虚构影视源可用「示例影片 → 正片」复测。实际播放前，在插件设置填入有权使用的 HTTPS MP4 地址。
+
+## 一次查看全部插件
+
+```bash
+make preview
+make preview APPIMAGE=/绝对路径/HGhub.AppImage DEV_HOST=/绝对路径/dev_host
+```
+
+命令通过官方 `dev_host` 导入仓库内所有内容源和独立解析器，包括未列入订阅清单的插件。每次使用新的 `.acceptance/preview.*` 隔离目录，随后打开 AppImage。在插件中心的「已安装」查看导入结果。需要逐项验收指定插件时，使用上一节的 `make accept PLUGIN=<id>`。

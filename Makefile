@@ -2,7 +2,38 @@
 .DEFAULT_GOAL := help
 export ID PLUGIN PLUGINS DEV_HOST APPIMAGE
 
-.PHONY: help new check test host-test manifest appimage accept
+# 在 AppImage 所在目录执行。同步设置便携 home 和 XDG 路径，避免继承日常数据目录。
+define appimage_env
+export HOME="$$PWD/HGhub.AppImage.home" \
+	XDG_CONFIG_HOME="$$PWD/HGhub.AppImage.home/config" \
+	XDG_DATA_HOME="$$PWD/HGhub.AppImage.home/data" \
+	XDG_CACHE_HOME="$$PWD/HGhub.AppImage.home/cache" \
+	XDG_STATE_HOME="$$PWD/HGhub.AppImage.home/state" \
+	TMPDIR="$$PWD/HGhub.AppImage.home/tmp"; \
+unset APPIMAGE
+endef
+
+# 只有运行器明确报告 FUSE 失败才回退。保留原始诊断，普通退出沿用原退出码。
+# 重试复用同一可执行文件和便携 home，不重复导入插件。
+define launch_appimage
+appimage_stderr=$$(mktemp "$$TMPDIR/appimage-stderr.XXXXXX"); \
+trap 'rm -f -- "$$appimage_stderr"' EXIT; \
+if ./HGhub.AppImage 2>"$$appimage_stderr"; then \
+	status=0; \
+else \
+	status=$$?; \
+fi; \
+cat "$$appimage_stderr" >&2; \
+if [ "$$status" -ne 0 ] && [ "$${APPIMAGE_EXTRACT_AND_RUN:-}" != 1 ] && \
+	grep -Eiq 'fusermount[0-9]*:.*mount failed|Cannot mount AppImage|dlopen\(\).*libfuse|AppImages require FUSE' "$$appimage_stderr"; then \
+	printf '%s\n' 'AppImage 的 FUSE 挂载失败，自动改用免挂载模式。' >&2; \
+	APPIMAGE_EXTRACT_AND_RUN=1 ./HGhub.AppImage; \
+else \
+	exit "$$status"; \
+fi
+endef
+
+.PHONY: help new check test host-test manifest appimage accept preview
 help:
 	@printf '%s\n' \
 		'HGhub 插件开发工具' \
@@ -24,6 +55,8 @@ help:
 		'                                准备 AppImage，本地缺少时下载官方最新版' \
 		'  make accept PLUGIN=<插件ID> [APPIMAGE=<路径>]' \
 		'                                单测通过后，以独立 home 启动 AppImage' \
+		'  make preview [APPIMAGE=<路径>] [DEV_HOST=<路径>]' \
+		'                                在新环境导入全部仓库插件并打开窗口供人工查看' \
 		'  APPIMAGE 用于指定已有的本地文件。操作步骤见 docs/acceptance.md。' \
 		'' \
 		'直接运行 make 也会显示此帮助。'
@@ -95,11 +128,22 @@ accept:
 			fi; \
 		done; \
 		cd .acceptance/appimage; \
-		export HOME="$$PWD/HGhub.AppImage.home" \
-			XDG_CONFIG_HOME="$$PWD/HGhub.AppImage.home/config" \
-			XDG_DATA_HOME="$$PWD/HGhub.AppImage.home/data" \
-			XDG_CACHE_HOME="$$PWD/HGhub.AppImage.home/cache" \
-			XDG_STATE_HOME="$$PWD/HGhub.AppImage.home/state" \
-			TMPDIR="$$PWD/HGhub.AppImage.home/tmp"; \
-		unset APPIMAGE; \
-		exec ./HGhub.AppImage
+		$(appimage_env); \
+		$(launch_appimage)
+
+
+# 在全新的便携目录预装源码，用官方宿主写入索引，然后才启动 AppImage。
+# 每轮单独复制可执行文件，便携 home 的名称与真实 AppImage 路径保持一致。
+preview: appimage
+	@set -eu; \
+		preview=$$(mktemp -d .acceptance/preview.XXXXXX); \
+		cp .acceptance/appimage/HGhub.AppImage "$$preview/HGhub.AppImage"; \
+		cd "$$preview"; \
+		$(appimage_env); \
+		mkdir -p "$$XDG_CONFIG_HOME" "$$XDG_DATA_HOME" "$$XDG_CACHE_HOME" "$$XDG_STATE_HOME" "$$TMPDIR"; \
+		cd ../..; \
+		DEV_HOST="$${DEV_HOST:-../HGhub/src-tauri/target/debug/examples/dev_host}" \
+			node tools/import-preview-plugins.js "$$XDG_DATA_HOME/com.hghub.player/hpp"; \
+		printf '预览环境：%s/%s\n' "$$PWD" "$$preview"; \
+		cd "$$preview"; \
+		$(launch_appimage)
